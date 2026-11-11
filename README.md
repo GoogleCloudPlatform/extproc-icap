@@ -1,0 +1,69 @@
+# Envoy extproc ICAP processor
+
+## What is it?
+
+This project provides a way to integrate Envoy's External Processing ([extproc](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter))
+feature with an Internet Content Adaptation Protocol ([ICAP](https://en.wikipedia.org/wiki/Internet_Content_Adaptation_Protocol)) server. It allows both for inspecting 
+request headers and body and response headers and body. Common use cases are virus/malware scanning or Data Loss Protection.
+
+## What can I use it with?
+
+You can use it with:
+
+- Open source Envoy proxy (see sample configuration in [tests/envoy.yaml](tests/envoy.yaml))
+- Google Cloud [Secure Web Proxy](https://docs.cloud.google.com/secure-web-proxy/docs/overview) via [Service Extensions](https://docs.cloud.google.com/service-extensions/docs/swp-extensions-overview)
+- Google Cloud [Application Load Balancer](https://docs.cloud.google.com/load-balancing/docs/application-load-balancer) via [Service Extensions](https://docs.cloud.google.com/service-extensions/docs/lb-extensions-overview)
+
+## Building
+
+A sample [`Dockerfile`](Dockerfile) has been provided.
+
+## Configuration
+
+The binary accepts the following parameters:
+
+```sh
+Usage of ./icapprocessor:
+  -cache-request-replies
+        Cache request processing replies (REQMOD)
+  -cache-response-replies
+        Cache response processing replies (RESPMOD) (default true)
+  -fail-closed
+        Failed closed on any ICAP errors (default true)
+  -icap-timeout duration
+        ICAP server timeout in seconds (default 1s)
+  -icap-url string
+        ICAP URL (icap://<host>:<port>/<path>)
+  -log-level string
+        Set log level (DEBUG, INFO, WARN, ERROR) (default "INFO")
+  -port int
+        Port to listen to (default 8080)
+  -process-requests
+        Process requests (REQMOD)
+  -process-responses
+        Process requests (RESPMOD) (default true)
+  -project string
+        Google Cloud project ID
+  -reply-cache-capacity int
+        Maximum capacity of the ICAP reply cache (default 1000)
+  -reply-cache-lifetime duration
+        Cache lifetime of ICAP replies (default 10m0s)
+  -request-cache-lifetime duration
+        Request cache lifetime (ie. maximum duration of request lifetime + processing duration) (default 10m0s)
+```
+
+You can also set `-project` and `-icap-url` via `GOOGLE_PROJECT` and `ICAP_URL` environment
+parameters.
+
+## Testing
+
+To run the test suite:
+
+```sh
+go test ./... -v
+```
+
+The test suite requires Docker or compatible container platform and runs [Envoy](https://www.envoyproxy.io/), 
+[clamav](https://www.clamav.net) with [c-icap server](https://github.com/c-icap/c-icap-server) and the 
+`icapprocessor` container itself.
+

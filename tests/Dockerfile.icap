@@ -1,0 +1,9 @@
+#
+#
+FROM opencloudeu/clamav-icap:latest
+
+# "This is a test signature for swp-icap"
+RUN echo "TestSignature:0:*:5468697320697320612074657374207369676e617475726520666f72207377702d696361700a" > /var/lib/clamav/test.ndb && \
+    chown -R clamav:clamav /var/lib/clamav/test.ndb 
+
+RUN echo "" >> /etc/c-icap/c-icap.magic && echo "0:X5O:EICARCOM:EICAR test file:EXECUTABLE" >> /etc/c-icap/c-icap.magic
