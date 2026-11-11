@@ -23,19 +23,25 @@ A sample [`Dockerfile`](Dockerfile) has been provided.
 The binary accepts the following parameters:
 
 ```sh
-Usage of ./icapprocessor:
+Usage of icapprocessor:
   -cache-request-replies
         Cache request processing replies (REQMOD)
   -cache-response-replies
         Cache response processing replies (RESPMOD) (default true)
   -fail-closed
         Failed closed on any ICAP errors (default true)
+  -icap-authentication
+        Add authentication to calls to ICAP server (service account bearer token)
   -icap-timeout duration
         ICAP server timeout in seconds (default 1s)
   -icap-url string
         ICAP URL (icap://<host>:<port>/<path>)
+  -immediate-response
+        Use immediate response return (default true)
   -log-level string
         Set log level (DEBUG, INFO, WARN, ERROR) (default "INFO")
+  -override-modified-status int
+        Override status code on response (default 403)
   -port int
         Port to listen to (default 8080)
   -process-requests
@@ -55,6 +61,10 @@ Usage of ./icapprocessor:
 You can also set `-project` and `-icap-url` via `GOOGLE_PROJECT` and `ICAP_URL` environment
 parameters.
 
+## Terraform example
+
+A Terraform deployment example has been provided in [`terraform/`](terraform/).
+
 ## Testing
 
 To run the test suite:
@@ -67,3 +77,7 @@ The test suite requires Docker or compatible container platform and runs [Envoy]
 [clamav](https://www.clamav.net) with [c-icap server](https://github.com/c-icap/c-icap-server) and the 
 `icapprocessor` container itself.
 
+## Security
+
+Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is 
+determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules).

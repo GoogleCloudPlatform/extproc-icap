@@ -57,6 +57,9 @@ func main() {
 	requestCacheLifetimePtr := flag.Duration("request-cache-lifetime", 600*time.Second, "Request cache lifetime (ie. maximum duration of request lifetime + processing duration)")
 	replyCacheLifetimePtr := flag.Duration("reply-cache-lifetime", 600*time.Second, "Cache lifetime of ICAP replies")
 	replyCacheCapacityPtr := flag.Int("reply-cache-capacity", 1000, "Maximum capacity of the ICAP reply cache")
+	icapAuthenticationPtr := flag.Bool("icap-authentication", false, "Add authentication to calls to ICAP server (service account bearer token)")
+	useImmediateResponsePtr := flag.Bool("immediate-response", true, "Use immediate response return")
+	modificationStatusCodePtr := flag.Int("override-modified-status", 403, "Override status code on response")
 
 	failClosedPtr := flag.Bool("fail-closed", true, "Failed closed on any ICAP errors")
 	icapTimeoutPtr := flag.Duration("icap-timeout", 1000*time.Millisecond, "ICAP server timeout in seconds")
@@ -79,14 +82,17 @@ func main() {
 	logger := slog.New(logHandler)
 
 	config := icapprocessor.IcapProcessorConfig{
-		ProjectID:        *projectIDPtr,
-		IcapURL:          *icapURLPtr,
-		ProcessRequests:  *processRequestsPtr,
-		ProcessResponses: *processResponsesPtr,
-		FailClosed:       *failClosedPtr,
-		IcapTimeout:      *icapTimeoutPtr,
-		CacheReqMOD:      *cacheReqmodPtr,
-		CacheRespMOD:     *cacheRespmodPtr,
+		ProjectID:            *projectIDPtr,
+		IcapURL:              *icapURLPtr,
+		IcapTimeout:          *icapTimeoutPtr,
+		IcapBearerAuth:       *icapAuthenticationPtr,
+		ProcessRequests:      *processRequestsPtr,
+		ProcessResponses:     *processResponsesPtr,
+		FailClosed:           *failClosedPtr,
+		CacheReqMOD:          *cacheReqmodPtr,
+		CacheRespMOD:         *cacheRespmodPtr,
+		UseImmediateResponse: *useImmediateResponsePtr,
+		ModifiedStatusCode:   modificationStatusCodePtr,
 	}
 
 	logger.Info("Configuration", "config", config)

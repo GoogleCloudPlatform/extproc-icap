@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 static_resources:
   listeners:
     - name: listener_0
@@ -35,7 +49,7 @@ static_resources:
                           direct_response:
                             status: 200
                             body:
-                              inline_string: "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+                              inline_string: 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
                         - match:
                             prefix: "/"
                           direct_response:
@@ -49,7 +63,7 @@ static_resources:
                       grpc_service:
                         envoy_grpc:
                           cluster_name: ext_proc_cluster
-                      failure_mode_allow: true
+                      failure_mode_allow: false
                       message_timeout: "10s" # Test value, ICAP timeout is 5 seconds
                       processing_mode:
                         request_header_mode: SEND

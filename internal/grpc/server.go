@@ -186,7 +186,7 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 			s.Logger.Debug("HTTP request (request headers)", "request", currentRequest)
 
 			if headers.EndOfStream {
-				updatedRequest, err := (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.CacheReqMOD, (*s.Processor).ReplyCache)
+				updatedRequest, err := (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheReqMOD, (*s.Processor).ReplyCache)
 				if err != nil {
 					if (*s.Processor).Config.FailClosed {
 						s.Logger.Error("Failed to process request via ICAP, failing closed.", "error", err)
@@ -195,7 +195,9 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 						s.Logger.Warn("Failed to process request via ICAP, continuing normally...", "error", err)
 					}
 				} else {
-					s.Logger.Debug("Processed via ICAP")
+					if (*s.Processor).Config.ProcessRequests {
+						s.Logger.Debug("Processed via ICAP")
+					}
 					currentRequest = updatedRequest
 				}
 			}
@@ -258,7 +260,7 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 				}
 
 				if headers.EndOfStream {
-					updatedRequest, err := (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.CacheRespMOD, (*s.Processor).ReplyCache)
+					updatedRequest, err := (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheRespMOD, (*s.Processor).ReplyCache)
 					if err != nil {
 						if (*s.Processor).Config.FailClosed {
 							s.Logger.Error("Failed to process response via ICAP, failing closed.", "error", err)
@@ -267,7 +269,9 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 							s.Logger.Warn("Failed to process response via ICAP, continuing normally...", "error", err)
 						}
 					} else {
-						s.Logger.Debug("Processed via ICAP")
+						if (*s.Processor).Config.ProcessResponses {
+							s.Logger.Debug("Processed via ICAP")
+						}
 						currentRequest = updatedRequest
 					}
 				}
@@ -293,7 +297,7 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 				s.Logger.Debug("HTTP request (request body)", "request", currentRequest)
 
 				if body.EndOfStream {
-					updatedRequest, err := (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.CacheReqMOD, (*s.Processor).ReplyCache)
+					updatedRequest, err := (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheReqMOD, (*s.Processor).ReplyCache)
 					if err != nil {
 						if (*s.Processor).Config.FailClosed {
 							s.Logger.Error("Failed to process request via ICAP, failing closed.", "error", err)
@@ -302,7 +306,9 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 							s.Logger.Warn("Failed to process request via ICAP, continuing normally...", "error", err)
 						}
 					} else {
-						s.Logger.Debug("Processed via ICAP")
+						if (*s.Processor).Config.ProcessRequests {
+							s.Logger.Debug("Processed via ICAP")
+						}
 						currentRequest = updatedRequest
 					}
 				}
@@ -319,19 +325,14 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 			}
 		case req.GetResponseBody() != nil:
 			body := req.GetResponseBody()
-			s.Logger.Debug("Incoming HTTP response body", "end_of_stream", body.EndOfStream)
+			s.Logger.Debug("Incoming HTTP response body", "response_body_length", len(body.Body), "end_of_stream", body.EndOfStream)
 
-			response = &extproc.ProcessingResponse{
-				Response: &extproc.ProcessingResponse_ResponseBody{
-					ResponseBody: &extproc.BodyResponse{},
-				},
-			}
 			if currentRequest != nil {
-				currentRequest.ResponseBody = body.Body
+				currentRequest.ResponseBody = append(currentRequest.ResponseBody[:], body.Body[:]...)
 				s.Logger.Debug("Response body", "responseBody", string(currentRequest.ResponseBody))
 
 				if body.EndOfStream {
-					updatedRequest, err := (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.CacheRespMOD, (*s.Processor).ReplyCache)
+					updatedRequest, err := (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheRespMOD, (*s.Processor).ReplyCache)
 
 					if err != nil {
 						if (*s.Processor).Config.FailClosed {
@@ -342,20 +343,48 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 						}
 					} else {
 						if currentRequest.ResponseBodyUpdated {
-							s.Logger.Debug("Processed via ICAP, body change signaled.")
-							response = &extproc.ProcessingResponse{
-								Response: &extproc.ProcessingResponse_ResponseBody{
-									ResponseBody: extprocutils.AddBodyStringMutation(string(currentRequest.ResponseBody), false),
-								},
+							s.Logger.Debug("Processed via ICAP, body change signaled.", "new_body_length", len(currentRequest.ResponseBody), "new_body", string(currentRequest.ResponseBody))
+							if (*s.Processor).Config.UseImmediateResponse {
+								statusCode := extproctype.StatusCode(currentRequest.Response.StatusCode)
+								if (*s.Processor).Config.ModifiedStatusCode != nil {
+									statusCode = extproctype.StatusCode(*(*s.Processor).Config.ModifiedStatusCode)
+								}
+								s.Logger.Debug("Returning immediate response", "status_code", statusCode.Number(), "response_body_length", len(currentRequest.ResponseBody))
+								response = &extproc.ProcessingResponse{
+									Response: &extproc.ProcessingResponse_ImmediateResponse{
+										ImmediateResponse: &extproc.ImmediateResponse{
+											Status: &extproctype.HttpStatus{
+												Code: extproctype.StatusCode(statusCode),
+											},
+											Body: currentRequest.ResponseBody,
+										},
+									},
+								}
+							} else {
+								response = &extproc.ProcessingResponse{
+									Response: &extproc.ProcessingResponse_ResponseBody{
+										ResponseBody: extprocutils.AddBodyStringMutation(string(currentRequest.ResponseBody), false),
+									},
+								}
 							}
 						}
 						currentRequest = updatedRequest
 					}
 				}
-				// This is the last of this request
-				(*s.Cache).Delete(cacheKey)
 
-				s.Logger.Debug("HTTP request (response body)", "request", currentRequest)
+				// This is the last of this request
+				if body.EndOfStream {
+					(*s.Cache).Delete(cacheKey)
+					if response == nil {
+						response = &extproc.ProcessingResponse{
+							Response: &extproc.ProcessingResponse_ResponseBody{
+								ResponseBody: &extproc.BodyResponse{},
+							},
+						}
+					}
+				} else {
+					(*s.Cache).Set(cacheKey, *currentRequest)
+				}
 			} else {
 				s.Logger.Error("Received response body but no matching requests exists, ignoring.", "request_id", cacheKey)
 			}
