@@ -20,6 +20,17 @@ You can use it with:
 
 A sample [`Dockerfile`](Dockerfile) has been provided.
 
+You can also install the binary via:
+
+```sh
+go install github.com/GoogleCloudPlatform/extproc-icap/cmd/icapprocessor
+```
+
+## Deploying
+
+You can deploy the built container as Cloud Run function (see Terraform example). An example
+`extproc` configuration for Envoy can be found in [`tests/envoy.yaml`](tests/envoy.yaml).d
+
 ## Configuration
 
 The binary accepts the following parameters:
@@ -27,37 +38,47 @@ The binary accepts the following parameters:
 ```sh
 Usage of icapprocessor:
   -cache-request-replies
-        Cache request processing replies (REQMOD)
+    	Cache request processing replies (REQMOD)
   -cache-response-replies
-        Cache response processing replies (RESPMOD) (default true)
+    	Cache response processing replies (RESPMOD) (default true)
   -fail-closed
-        Failed closed on any ICAP errors (default true)
+    	Failed closed on any ICAP errors (default true)
   -icap-authentication
-        Add authentication to calls to ICAP server (service account bearer token)
+    	Add authentication to calls to ICAP server (service account bearer token)
   -icap-timeout duration
-        ICAP server timeout in seconds (default 1s)
+    	ICAP server timeout in seconds (default 1s)
+  -icap-tunneling
+    	Tunnel ICAP connections through HTTP/2 h2c
   -icap-url string
-        ICAP URL (icap://<host>:<port>/<path>)
+    	ICAP URL (icap://<host>:<port>/<path>)
+  -ignore-request-headers string
+    	List of headers ignored by request modification (separated by comma)
+  -ignore-response-headers string
+    	List of headers ignored by response modification (separated by comma)
   -immediate-response
-        Use immediate response return (default true)
+    	Use immediate response return (default true)
   -log-level string
-        Set log level (DEBUG, INFO, WARN, ERROR) (default "INFO")
+    	Set log level (DEBUG, INFO, WARN, ERROR) (default "INFO")
   -override-modified-status int
-        Override status code on response (default 403)
+    	Override status code on response (only when using immediate response)
   -port int
-        Port to listen to (default 8080)
-  -process-requests
-        Process requests (REQMOD)
-  -process-responses
-        Process requests (RESPMOD) (default true)
+    	Port to listen to (default 8080)
+  -process-request-bodies
+    	Process request bodies (REQMOD)
+  -process-request-headers
+    	Process request headers (REQMOD)
+  -process-response-bodies
+    	Process response bodies (RESPMOD) (default true)
+  -process-response-headers
+    	Process response headers (RESPMOD)
   -project string
-        Google Cloud project ID
+    	Google Cloud project ID
   -reply-cache-capacity int
-        Maximum capacity of the ICAP reply cache (default 1000)
+    	Maximum capacity of the ICAP reply cache (default 1000)
   -reply-cache-lifetime duration
-        Cache lifetime of ICAP replies (default 10m0s)
+    	Cache lifetime of ICAP replies (default 10m0s)
   -request-cache-lifetime duration
-        Request cache lifetime (ie. maximum duration of request lifetime + processing duration) (default 10m0s)
+    	Request cache lifetime (ie. maximum duration of request lifetime + processing duration) (default 10m0s)
 ```
 
 You can also set `-project` and `-icap-url` via `GOOGLE_PROJECT` and `ICAP_URL` environment
@@ -78,6 +99,8 @@ go test ./... -v
 The test suite requires Docker or compatible container platform and runs [Envoy](https://www.envoyproxy.io/), 
 [clamav](https://www.clamav.net) with [c-icap server](https://github.com/c-icap/c-icap-server) and the 
 `icapprocessor` container itself.
+
+There is also a [ICAP test server](cmd/icaptestserver/) included for experimenting.
 
 ## Security
 

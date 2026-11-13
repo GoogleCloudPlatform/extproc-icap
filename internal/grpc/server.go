@@ -31,9 +31,9 @@ import (
 
 	icapprocessor "github.com/GoogleCloudPlatform/extproc-icap"
 	extprocutils "github.com/GoogleCloudPlatform/extproc-icap/pkg/utils"
+	extprocbase "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extproc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	extproctype "github.com/envoyproxy/go-control-plane/envoy/type/v3"
-	icapclient "github.com/rosmo/icap-client"
 )
 
 type GrpcIcapProcessor struct {
@@ -119,6 +119,34 @@ func (s *IcapProcessorCalloutService) handleFailedProcessing() (*extproc.Process
 	}, nil
 }
 
+func (s *IcapProcessorCalloutService) calculateHeaderMutation(old *http.Header, new *http.Header) *extproc.HeadersResponse {
+	headerMutation := &extproc.HeaderMutation{}
+
+	for k, _ := range *old {
+		if _, ok := (*new)[k]; !ok {
+			s.Logger.Debug("Removing header", "header", k)
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, k)
+		}
+	}
+	for k, v := range *new {
+		for _, vv := range v {
+			s.Logger.Debug("Updating header", "header", k)
+			headerMutation.SetHeaders = append(headerMutation.SetHeaders, &extprocbase.HeaderValueOption{
+				Header: &extprocbase.HeaderValue{
+					Key:      k,
+					RawValue: []byte(vv),
+				},
+			})
+		}
+	}
+	return &extproc.HeadersResponse{
+		Response: &extproc.CommonResponse{
+			HeaderMutation:  headerMutation,
+			ClearRouteCache: false,
+		},
+	}
+}
+
 // Process processes incoming gRPC streams.
 func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_ProcessServer) error {
 	for {
@@ -185,8 +213,18 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 
 			s.Logger.Debug("HTTP request (request headers)", "request", currentRequest)
 
+			response = &extproc.ProcessingResponse{
+				Response: &extproc.ProcessingResponse_RequestHeaders{
+					RequestHeaders: &extproc.HeadersResponse{},
+				},
+			}
+
 			if headers.EndOfStream {
-				updatedRequest, err := (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheReqMOD, (*s.Processor).ReplyCache)
+				var updatedRequest *icapprocessor.Request
+				var err error
+				if (*s.Processor).Config.ProcessRequestHeaders {
+					updatedRequest, err = (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest)
+				}
 				if err != nil {
 					if (*s.Processor).Config.FailClosed {
 						s.Logger.Error("Failed to process request via ICAP, failing closed.", "error", err)
@@ -195,19 +233,22 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 						s.Logger.Warn("Failed to process request via ICAP, continuing normally...", "error", err)
 					}
 				} else {
-					if (*s.Processor).Config.ProcessRequests {
-						s.Logger.Debug("Processed via ICAP")
+					if updatedRequest != nil {
+						s.Logger.Debug("Processed via ICAP", "request_header_updated", updatedRequest.RequestHeaderUpdated)
+						if updatedRequest.RequestHeaderUpdated {
+							response = &extproc.ProcessingResponse{
+								Response: &extproc.ProcessingResponse_RequestHeaders{
+									RequestHeaders: s.calculateHeaderMutation(&currentRequest.Request.Header, &updatedRequest.RequestHeaders),
+								},
+							}
+						}
+						currentRequest = updatedRequest
 					}
-					currentRequest = updatedRequest
 				}
 			}
 
-			(*s.Cache).Set(cacheKey, *currentRequest)
-
-			response = &extproc.ProcessingResponse{
-				Response: &extproc.ProcessingResponse_RequestHeaders{
-					RequestHeaders: &extproc.HeadersResponse{},
-				},
+			if currentRequest != nil {
+				(*s.Cache).Set(cacheKey, *currentRequest)
 			}
 		case req.GetResponseHeaders() != nil:
 			headers := req.GetResponseHeaders()
@@ -258,9 +299,32 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 				for k, v := range metadataContext.TypedFilterMetadata {
 					s.Logger.Debug("Metadata", "topkey", k, "value", v)
 				}
-
-				if headers.EndOfStream {
-					updatedRequest, err := (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheRespMOD, (*s.Processor).ReplyCache)
+				response = &extproc.ProcessingResponse{
+					Response: &extproc.ProcessingResponse_ResponseHeaders{
+						ResponseHeaders: &extproc.HeadersResponse{},
+					},
+				}
+				if headers.EndOfStream || (*s.Processor).Config.ProcessResponseHeaders {
+					var updatedRequest *icapprocessor.Request
+					var err error
+					if (*s.Processor).Config.ProcessResponseHeaders {
+						// Remove Content-Length & Transfer-Encoding from this, since we don't have body
+						newResponseHeaders := http.Header{}
+						for k, v := range currentRequest.Response.Header {
+							if strings.ToLower(k) != "content-length" && strings.ToLower(k) != "transfer-encoding" {
+								newResponseHeaders[k] = v
+							}
+						}
+						savedHeaders := currentRequest.Response.Header
+						savedContentLength := currentRequest.Response.ContentLength
+						currentRequest.Response.ContentLength = 0
+						currentRequest.Response.Header = newResponseHeaders
+						updatedRequest, err = (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest)
+						if updatedRequest != nil {
+							updatedRequest.Response.Header = savedHeaders
+							updatedRequest.Response.ContentLength = savedContentLength
+						}
+					}
 					if err != nil {
 						if (*s.Processor).Config.FailClosed {
 							s.Logger.Error("Failed to process response via ICAP, failing closed.", "error", err)
@@ -269,10 +333,17 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 							s.Logger.Warn("Failed to process response via ICAP, continuing normally...", "error", err)
 						}
 					} else {
-						if (*s.Processor).Config.ProcessResponses {
+						if updatedRequest != nil {
 							s.Logger.Debug("Processed via ICAP")
+							if updatedRequest.ResponseHeaderUpdated {
+								response = &extproc.ProcessingResponse{
+									Response: &extproc.ProcessingResponse_ResponseHeaders{
+										ResponseHeaders: s.calculateHeaderMutation(&currentRequest.Response.Header, &updatedRequest.ResponseHeaders),
+									},
+								}
+							}
+							currentRequest = updatedRequest
 						}
-						currentRequest = updatedRequest
 					}
 				}
 
@@ -281,11 +352,6 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 				s.Logger.Debug("HTTP request (response headers)", "request", currentRequest)
 			} else {
 				s.Logger.Error("Received response body but no matching requests exists, ignoring.", "request_id", cacheKey)
-			}
-			response = &extproc.ProcessingResponse{
-				Response: &extproc.ProcessingResponse_ResponseHeaders{
-					ResponseHeaders: &extproc.HeadersResponse{},
-				},
 			}
 		case req.GetRequestBody() != nil:
 			body := req.GetRequestBody()
@@ -297,7 +363,16 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 				s.Logger.Debug("HTTP request (request body)", "request", currentRequest)
 
 				if body.EndOfStream {
-					updatedRequest, err := (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheReqMOD, (*s.Processor).ReplyCache)
+					response = &extproc.ProcessingResponse{
+						Response: &extproc.ProcessingResponse_RequestBody{
+							RequestBody: &extproc.BodyResponse{},
+						},
+					}
+					var updatedRequest *icapprocessor.Request
+					var err error
+					if (*s.Processor).Config.ProcessRequestBodies {
+						updatedRequest, err = (*s.Processor).ProcessRequestViaICAP(stream.Context(), currentRequest)
+					}
 					if err != nil {
 						if (*s.Processor).Config.FailClosed {
 							s.Logger.Error("Failed to process request via ICAP, failing closed.", "error", err)
@@ -306,10 +381,48 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 							s.Logger.Warn("Failed to process request via ICAP, continuing normally...", "error", err)
 						}
 					} else {
-						if (*s.Processor).Config.ProcessRequests {
-							s.Logger.Debug("Processed via ICAP")
+						if updatedRequest != nil {
+							s.Logger.Debug("Processed via ICAP", "request_body_updated", currentRequest.RequestBodyUpdated, "request_headers_updated", currentRequest.RequestHeaderUpdated)
+
+							if currentRequest.RequestHeaderUpdated || currentRequest.RequestBodyUpdated {
+								if (*s.Processor).Config.UseImmediateResponse {
+									statusCode := extproctype.StatusCode(403)
+									if (*s.Processor).Config.ModifiedStatusCode != nil {
+										statusCode = extproctype.StatusCode(*(*s.Processor).Config.ModifiedStatusCode)
+									}
+									s.Logger.Debug("Returning immediate response", "status_code", statusCode.Number())
+									response = &extproc.ProcessingResponse{
+										Response: &extproc.ProcessingResponse_ImmediateResponse{
+											ImmediateResponse: &extproc.ImmediateResponse{
+												Status: &extproctype.HttpStatus{
+													Code: extproctype.StatusCode(statusCode),
+												},
+												Body: []byte(""), // We don't really have a configurable body here
+											},
+										},
+									}
+								} else {
+									response = &extproc.ProcessingResponse{
+										Response: &extproc.ProcessingResponse_RequestBody{
+											RequestBody: extprocutils.AddBodyStringMutation(string(currentRequest.RequestBody), false),
+										},
+									}
+
+									var rb *extproc.ProcessingResponse_RequestBody = response.Response.(*extproc.ProcessingResponse_RequestBody)
+
+									if currentRequest.RequestHeaderUpdated {
+										headerMutation := s.calculateHeaderMutation(&currentRequest.Request.Header, &updatedRequest.RequestHeaders)
+										rb.RequestBody.Response.HeaderMutation = headerMutation.Response.HeaderMutation
+									}
+
+									if !currentRequest.RequestBodyUpdated {
+										rb.RequestBody.Response.BodyMutation = nil
+									}
+								}
+
+								currentRequest = updatedRequest
+							}
 						}
-						currentRequest = updatedRequest
 					}
 				}
 
@@ -317,11 +430,6 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 
 			} else {
 				s.Logger.Error("Received request body but no matching requests exists, ignoring.", "request_id", cacheKey)
-			}
-			response = &extproc.ProcessingResponse{
-				Response: &extproc.ProcessingResponse_RequestBody{
-					RequestBody: &extproc.BodyResponse{},
-				},
 			}
 		case req.GetResponseBody() != nil:
 			body := req.GetResponseBody()
@@ -332,8 +440,11 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 				s.Logger.Debug("Response body", "responseBody", string(currentRequest.ResponseBody))
 
 				if body.EndOfStream {
-					updatedRequest, err := (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest, (*s.Processor).Config.IcapBearerAuth, (*s.Processor).Config.CacheRespMOD, (*s.Processor).ReplyCache)
-
+					var updatedRequest *icapprocessor.Request
+					var err error
+					if (*s.Processor).Config.ProcessResponseBodies {
+						updatedRequest, err = (*s.Processor).ProcessResponseViaICAP(stream.Context(), currentRequest)
+					}
 					if err != nil {
 						if (*s.Processor).Config.FailClosed {
 							s.Logger.Error("Failed to process response via ICAP, failing closed.", "error", err)
@@ -342,33 +453,40 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 							s.Logger.Warn("Failed to process response via ICAP, continuing normally...", "error", err)
 						}
 					} else {
-						if currentRequest.ResponseBodyUpdated {
-							s.Logger.Debug("Processed via ICAP, body change signaled.", "new_body_length", len(currentRequest.ResponseBody), "new_body", string(currentRequest.ResponseBody))
-							if (*s.Processor).Config.UseImmediateResponse {
-								statusCode := extproctype.StatusCode(currentRequest.Response.StatusCode)
-								if (*s.Processor).Config.ModifiedStatusCode != nil {
-									statusCode = extproctype.StatusCode(*(*s.Processor).Config.ModifiedStatusCode)
-								}
-								s.Logger.Debug("Returning immediate response", "status_code", statusCode.Number(), "response_body_length", len(currentRequest.ResponseBody))
-								response = &extproc.ProcessingResponse{
-									Response: &extproc.ProcessingResponse_ImmediateResponse{
-										ImmediateResponse: &extproc.ImmediateResponse{
-											Status: &extproctype.HttpStatus{
-												Code: extproctype.StatusCode(statusCode),
+						if updatedRequest != nil {
+							if currentRequest.ResponseBodyUpdated {
+								s.Logger.Debug("Processed via ICAP, body change signaled.", "new_body_length", len(currentRequest.ResponseBody), "new_body", string(currentRequest.ResponseBody))
+								if (*s.Processor).Config.UseImmediateResponse {
+									statusCode := extproctype.StatusCode(currentRequest.Response.StatusCode)
+									if (*s.Processor).Config.ModifiedStatusCode != nil {
+										statusCode = extproctype.StatusCode(*(*s.Processor).Config.ModifiedStatusCode)
+									}
+									s.Logger.Debug("Returning immediate response", "status_code", statusCode.Number(), "response_body_length", len(currentRequest.ResponseBody))
+									response = &extproc.ProcessingResponse{
+										Response: &extproc.ProcessingResponse_ImmediateResponse{
+											ImmediateResponse: &extproc.ImmediateResponse{
+												Status: &extproctype.HttpStatus{
+													Code: extproctype.StatusCode(statusCode),
+												},
+												Body: currentRequest.ResponseBody,
 											},
-											Body: currentRequest.ResponseBody,
 										},
-									},
-								}
-							} else {
-								response = &extproc.ProcessingResponse{
-									Response: &extproc.ProcessingResponse_ResponseBody{
-										ResponseBody: extprocutils.AddBodyStringMutation(string(currentRequest.ResponseBody), false),
-									},
+									}
+								} else {
+									bodyMutation := extprocutils.AddBodyStringMutation(string(currentRequest.ResponseBody), false)
+									if currentRequest.ResponseHeaderUpdated {
+										headerMutation := s.calculateHeaderMutation(&currentRequest.Response.Header, &updatedRequest.ResponseHeaders)
+										bodyMutation.Response.HeaderMutation = headerMutation.Response.HeaderMutation
+									}
+									response = &extproc.ProcessingResponse{
+										Response: &extproc.ProcessingResponse_ResponseBody{
+											ResponseBody: bodyMutation,
+										},
+									}
 								}
 							}
+							currentRequest = updatedRequest
 						}
-						currentRequest = updatedRequest
 					}
 				}
 
@@ -432,19 +550,11 @@ func (rl *GrpcIcapProcessor) StopServer() error {
 }
 
 func NewGrpcIcapProcessor(config icapprocessor.IcapProcessorConfig, cache icapprocessor.IcapRequestCache, replyCache icapprocessor.IcapReplyCache, logger *slog.Logger) (*GrpcIcapProcessor, error) {
-	icapClient, err := icapclient.NewClient(icapclient.WithICAPConnectionTimeout(config.IcapTimeout))
+	impl, err := icapprocessor.NewIcapProcessor(logger, config, &cache, &replyCache)
 	if err != nil {
 		return nil, err
 	}
 	return &GrpcIcapProcessor{
-		IcapProcessorImpl: icapprocessor.IcapProcessorImpl{
-			StopRequested: make(chan bool, 1),
-			Stopped:       make(chan bool, 1),
-			Logger:        logger,
-			Cache:         &cache,
-			ReplyCache:    &replyCache,
-			Client:        &icapClient,
-			Config:        config,
-		},
+		IcapProcessorImpl: *impl,
 	}, nil
 }

@@ -13,3 +13,6 @@
 *.out
 
 cmd/icapprocessor/icapprocessor
+terraform/terraform.tfvars
+terraform/*.tfstate
+terraform/*.tfstate.*

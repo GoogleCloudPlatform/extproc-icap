@@ -21,19 +21,26 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"cloud.google.com/go/auth"
-	"cloud.google.com/go/auth/credentials"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	icapclient "github.com/rosmo/icap-client"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
+	"google.golang.org/api/idtoken"
 )
 
 type HttpRequest struct {
@@ -47,8 +54,9 @@ type HttpResponse struct {
 type Request struct {
 	RequestId string `json:"request_id"`
 
-	Request     HttpRequest `json:"request"`
-	RequestBody []byte      `json:"request_body,omitempty"`
+	Request        HttpRequest `json:"request"`
+	RequestBody    []byte      `json:"request_body,omitempty"`
+	RequestHeaders http.Header `json:"request_headers,omitempty"`
 
 	RequestHeaderUpdated bool
 	RequestBodyUpdated   bool
@@ -56,8 +64,9 @@ type Request struct {
 	FilterMetadata      map[string]interface{}
 	TypedFilterMetadata map[string]interface{}
 
-	Response     HttpResponse `json:"response"`
-	ResponseBody []byte       `json:"response_body,omitempty"`
+	Response        HttpResponse `json:"response"`
+	ResponseBody    []byte       `json:"response_body,omitempty"`
+	ResponseHeaders http.Header  `json:"response_headers,omitempty"`
 
 	ResponseHeaderUpdated bool
 	ResponseBodyUpdated   bool
@@ -96,24 +105,33 @@ type IcapProcessorConfig struct {
 	IcapURL        string        `json:"icap_url"`
 	IcapTimeout    time.Duration `json:"icap_timeout"`
 	IcapBearerAuth bool          `json:"icap_bearer_auth"`
+	IcapTunneling  bool          `json:"icap_h2c_tunneling"`
 
-	ProcessRequests  bool `json:"process_requests"`
-	ProcessResponses bool `json:"process_responses"`
-	FailClosed       bool `json:"fail_closed"`
+	TlsSkipVerify          bool           `json:"tls_skip_verify"`
+	TlsCertPool            *x509.CertPool `json:"-"`
+	ProcessRequestHeaders  bool           `json:"process_request_headers"`
+	ProcessResponseHeaders bool           `json:"process_response_headers"`
+	ProcessRequestBodies   bool           `json:"process_request_bodies"`
+	ProcessResponseBodies  bool           `json:"process_response_bodies"`
+
+	FailClosed bool `json:"fail_closed"`
 
 	CacheReqMOD  bool `json:"cache_reqmod"`
 	CacheRespMOD bool `json:"cache_respmod"`
 
 	UseImmediateResponse bool `json:"use_immediate_response"`
 	ModifiedStatusCode   *int `json:"modified_status_code"`
+
+	IgnoreRequestHeaders  []string `json:"ignore_request_headers"`
+	IgnoreResponseHeaders []string `json:"ignore_response_headers"`
 }
 
 type IcapProcessor interface {
 	StartServer(port int) error
 	StopServer() error
 
-	ProcessRequestViaICAP(ctx context.Context, request *Request, bearerAuth bool, useCache bool, cache *IcapReplyCache) (*Request, error)
-	ProcessResponseViaICAP(ctx context.Context, request *Request, bearerAuth bool, useCache bool, cache *IcapReplyCache) (*Request, error)
+	ProcessRequestViaICAP(ctx context.Context, request *Request) (*Request, error)
+	ProcessResponseViaICAP(ctx context.Context, request *Request) (*Request, error)
 }
 
 type IcapProcessorImpl struct {
@@ -128,10 +146,12 @@ type IcapProcessorImpl struct {
 	Client     *icapclient.Client
 
 	Config IcapProcessorConfig
+
+	ClientMutex sync.Mutex
 }
 
-var bearerToken *auth.Token
-var authCredentials *auth.Credentials
+var bearerToken *oauth2.Token
+var authCredentials *oauth2.TokenSource
 
 type SendFromCacheFunc func(cacheKey string)
 
@@ -141,16 +161,33 @@ func (c IcapProcessorConfig) LogValue() slog.Value {
 	if err == nil {
 		icapUrlParsedStr = icapUrlParsed.Redacted()
 	}
-	return slog.GroupValue(
+	attrs := []slog.Attr{
 		slog.String("project_id", c.ProjectID),
 		slog.String("icap_url", icapUrlParsedStr),
 		slog.Duration("icap_timeout", c.IcapTimeout),
 		slog.Bool("icap_bearer_auth", c.IcapBearerAuth),
-		slog.Bool("process_requests", c.ProcessRequests),
-		slog.Bool("process_responses", c.ProcessResponses),
+		slog.Bool("icap_h2c_tunneling", c.IcapTunneling),
+		slog.Bool("tls_skip_verify", c.TlsSkipVerify),
+		slog.Any("process_requests", slog.GroupValue(
+			slog.Bool("headers", c.ProcessRequestHeaders),
+			slog.Bool("bodies", c.ProcessRequestBodies),
+		)),
+		slog.Any("process_responses", slog.GroupValue(
+			slog.Bool("headers", c.ProcessResponseHeaders),
+			slog.Bool("bodies", c.ProcessResponseBodies),
+		)),
 		slog.Bool("fail_closed", c.FailClosed),
 		slog.Bool("cache_reqmod", c.CacheReqMOD),
 		slog.Bool("cache_respmod", c.CacheRespMOD),
+		slog.Bool("immediate_response", c.UseImmediateResponse),
+		slog.String("ignore_request_headers", strings.Join(c.IgnoreRequestHeaders, ",")),
+		slog.String("ignore_response_headers", strings.Join(c.IgnoreResponseHeaders, ",")),
+	}
+	if c.ModifiedStatusCode != nil {
+		attrs = append(attrs, slog.Int("modified_status_code", *c.ModifiedStatusCode))
+	}
+	return slog.GroupValue(
+		attrs...,
 	)
 }
 
@@ -214,12 +251,58 @@ func NewRequest(requestId string) *Request {
 	}
 }
 
-func refreshAuthCredentials(ctx context.Context) error {
+// https://github.com/googleapis/google-api-go-client/issues/873#issuecomment-779788114
+func IDTokenTokenSource(ctx context.Context, audience string) (*oauth2.TokenSource, error) {
+	// First we try the idtoken package, which only works for service accounts
+	ts, err := idtoken.NewTokenSource(ctx, audience)
+	if err != nil {
+		if !strings.Contains(err.Error(), `"authorized_user"`) {
+			return nil, err
+		}
+		// If that fails, we use our Application Default Credentials to fetch an id_token on the fly
+		gts, err := google.DefaultTokenSource(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ts = oauth2.ReuseTokenSource(nil, &idTokenSource{TokenSource: gts})
+	}
+	return &ts, nil
+}
+
+// idTokenSource is an oauth2.TokenSource that wraps another
+// It takes the id_token from TokenSource and passes that on as a bearer token
+type idTokenSource struct {
+	TokenSource oauth2.TokenSource
+}
+
+func (s *idTokenSource) Token() (*oauth2.Token, error) {
+	token, err := s.TokenSource.Token()
+	if err != nil {
+		return nil, err
+	}
+
+	idToken, ok := token.Extra("id_token").(string)
+	if !ok {
+		return nil, fmt.Errorf("token did not contain an id_token")
+	}
+
+	return &oauth2.Token{
+		AccessToken: idToken,
+		TokenType:   "Bearer",
+		Expiry:      token.Expiry,
+	}, nil
+}
+
+func (p *IcapProcessorImpl) refreshAuthCredentials(ctx context.Context, icapURL string) error {
 	var err error
 	if authCredentials == nil {
-		authCredentials, err = credentials.DetectDefault(&credentials.DetectOptions{
-			Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
-		})
+		icapURLParsed, err := url.Parse(icapURL)
+		if err != nil {
+			return fmt.Errorf("failed to parse ICAP url: %w", err)
+		}
+		audience := fmt.Sprintf("https://%s/", icapURLParsed.Hostname())
+
+		authCredentials, err = IDTokenTokenSource(ctx, audience)
 		if err != nil {
 			return fmt.Errorf("failed to detect credentials: %w", err)
 		}
@@ -232,25 +315,30 @@ func refreshAuthCredentials(ctx context.Context) error {
 		}
 	}
 
-	bearerToken, err = authCredentials.Token(ctx)
+	bearerToken, err = (*authCredentials).Token()
 	if err != nil {
 		return fmt.Errorf("failed to get token: %w", err)
 	}
+
+	if p.Config.IcapTunneling {
+		// Only have one refresh happening at a time
+		p.ClientMutex.Lock()
+		p.SetupIcapClient(ctx, p.Config)
+		p.ClientMutex.Unlock()
+	}
+
 	return nil
 }
 
-func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *Request, bearerAuth bool, useCache bool, cache *IcapReplyCache) (*Request, error) {
-	if !p.Config.ProcessRequests {
-		return request, nil
+func (p IcapProcessorImpl) getIcapURL(config IcapProcessorConfig) string {
+	if strings.HasPrefix(config.IcapURL, "icap://") {
+		return config.IcapURL
 	}
-	p.Logger.Debug("Scanning request")
+	return strings.Replace(config.IcapURL, "icaps://", "icap://", 1)
+}
 
-	if bearerAuth {
-		err := refreshAuthCredentials(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
+func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *Request) (*Request, error) {
+	p.Logger.Debug("Scanning request")
 
 	httpReq := request.Request.Request
 	httpReq.Body = io.NopCloser(bytes.NewReader(request.RequestBody))
@@ -258,7 +346,7 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 	var resp icapclient.Response
 	var responseWasCached bool = false
 	reqCacheKey := ""
-	if useCache {
+	if p.Config.CacheReqMOD {
 		reqDumped, err := httputil.DumpRequest(&httpReq, true)
 		if err != nil {
 			return nil, err
@@ -266,7 +354,7 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 		respHash := sha256.New()
 		respHash.Write(reqDumped)
 		reqCacheKey = fmt.Sprintf("REQ:%x", respHash.Sum(nil))
-		cachedResponse, err := (*cache).Get(reqCacheKey)
+		cachedResponse, err := (*p.ReplyCache).Get(reqCacheKey)
 		if cachedResponse != nil {
 			resp.StatusCode = (*cachedResponse).StatusCode
 			resp.Status = (*cachedResponse).Status
@@ -282,12 +370,12 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 
 	var err error
 	if !responseWasCached {
-		req, err := icapclient.NewRequest(ctx, icapclient.MethodREQMOD, p.Config.IcapURL, &httpReq, nil)
+		req, err := icapclient.NewRequest(ctx, icapclient.MethodREQMOD, p.getIcapURL(p.Config), &httpReq, nil)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to create REQMOD request: %+v", err.Error())
 		}
-		if bearerAuth && bearerToken != nil {
-			req.Header["authorization"] = []string{fmt.Sprintf("Bearer %s", bearerToken.Value)}
+		if p.Config.IcapBearerAuth && !p.Config.IcapTunneling && bearerToken != nil {
+			req.Header["proxy-authorization"] = []string{fmt.Sprintf("Bearer %s", bearerToken.AccessToken)}
 		}
 		resp, err = p.Client.Do(req)
 		if err != nil {
@@ -304,12 +392,36 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 		// Content modified
 		if resp.StatusCode == http.StatusOK {
 			if resp.ContentRequest != nil {
+				icapReply.RequestHeaders = resp.ContentRequest.Header
+
+				var responseHeaders http.Header = make(http.Header)
+				for k, v := range resp.ContentRequest.Header {
+					var addHeader bool = true
+					for _, ignoredHeader := range p.Config.IgnoreRequestHeaders {
+						if strings.ToLower(k) == ignoredHeader {
+							addHeader = false
+							break
+						}
+					}
+					if addHeader {
+						responseHeaders[k] = v
+					}
+				}
+				if !maps.EqualFunc(request.Request.Header, responseHeaders, func(v1 []string, v2 []string) bool {
+					if cmp.Diff(v1, v2, cmpopts.SortSlices(func(a, b string) bool { return a < b })) == "" {
+						return true
+					}
+					return false
+				}) {
+					request.RequestHeaders = resp.ContentRequest.Header
+					request.RequestHeaderUpdated = true
+				}
+
 				receivedBody, err := p.readRawChunkedPayload(bufio.NewReader(resp.ContentRequest.Body), true)
 				if err == nil {
 					request.RequestBody = receivedBody
 					request.RequestBodyUpdated = true
 
-					icapReply.RequestHeaders = resp.ContentRequest.Header
 					icapReply.RequestContentLength = resp.ContentRequest.ContentLength
 					icapReply.RequestBody = receivedBody
 				} else {
@@ -318,9 +430,9 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 			} else {
 				return nil, err
 			}
-			(*cache).Set(reqCacheKey, icapReply)
+			(*p.ReplyCache).Set(reqCacheKey, icapReply)
 		} else {
-			(*cache).Set(reqCacheKey, icapReply)
+			(*p.ReplyCache).Set(reqCacheKey, icapReply)
 			return nil, err
 		}
 	}
@@ -370,13 +482,9 @@ func (p IcapProcessorImpl) readRawChunkedPayload(r *bufio.Reader, ignoreBroken b
 	return fullPayload, nil
 }
 
-func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *Request, bearerAuth bool, useCache bool, cache *IcapReplyCache) (*Request, error) {
-	if !p.Config.ProcessResponses {
-		return request, nil
-	}
-
-	if bearerAuth {
-		err := refreshAuthCredentials(ctx)
+func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *Request) (*Request, error) {
+	if p.Config.IcapBearerAuth {
+		err := p.refreshAuthCredentials(ctx, p.Config.IcapURL)
 		if err != nil {
 			return nil, err
 		}
@@ -388,7 +496,7 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 	var resp icapclient.Response
 	var responseWasCached bool = false
 	respCacheKey := ""
-	if useCache {
+	if p.Config.CacheRespMOD {
 		respDumped, err := httputil.DumpResponse(&httpResp, true)
 		if err != nil {
 			return nil, err
@@ -396,7 +504,7 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 		respHash := sha256.New()
 		respHash.Write(respDumped)
 		respCacheKey = fmt.Sprintf("RESP:%x", respHash.Sum(nil))
-		cachedResponse, err := (*cache).Get(respCacheKey)
+		cachedResponse, err := (*p.ReplyCache).Get(respCacheKey)
 		if cachedResponse != nil {
 			resp.StatusCode = (*cachedResponse).StatusCode
 			resp.Status = (*cachedResponse).Status
@@ -412,12 +520,12 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 
 	var err error
 	if !responseWasCached {
-		req, err := icapclient.NewRequest(ctx, icapclient.MethodRESPMOD, p.Config.IcapURL, nil, &httpResp)
+		req, err := icapclient.NewRequest(ctx, icapclient.MethodRESPMOD, p.getIcapURL(p.Config), nil, &httpResp)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to create RESPMOD request: %+v", err.Error())
 		}
-		if bearerAuth && bearerToken != nil {
-			req.Header["authorization"] = []string{fmt.Sprintf("Bearer %s", bearerToken.Value)}
+		if p.Config.IcapBearerAuth && !p.Config.IcapTunneling && bearerToken != nil {
+			req.Header["proxy-authorization"] = []string{fmt.Sprintf("Bearer %s", bearerToken.AccessToken)}
 		}
 		resp, err = p.Client.Do(req)
 		if err != nil {
@@ -436,6 +544,32 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 		// Content modified
 		if resp.StatusCode == http.StatusOK {
 			if resp.ContentResponse != nil {
+				icapReply.ResponseHeaders = resp.ContentResponse.Header
+				request.ResponseHeaders = resp.ContentResponse.Header
+
+				var responseHeaders http.Header = make(http.Header)
+				for k, v := range resp.ContentResponse.Header {
+					var addHeader bool = true
+					for _, ignoredHeader := range p.Config.IgnoreResponseHeaders {
+						if strings.ToLower(k) == ignoredHeader {
+							addHeader = false
+							break
+						}
+					}
+					if addHeader {
+						responseHeaders[k] = v
+					}
+				}
+
+				if !maps.EqualFunc(request.Response.Header, responseHeaders, func(v1 []string, v2 []string) bool {
+					if cmp.Diff(v1, v2, cmpopts.SortSlices(func(a, b string) bool { return a < b })) == "" {
+						return true
+					}
+					return false
+				}) {
+					request.ResponseHeaderUpdated = true
+				}
+
 				var receivedBody []byte
 				var err error
 				if responseWasCached {
@@ -447,7 +581,6 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 					request.ResponseBody = receivedBody
 					request.ResponseBodyUpdated = true
 
-					icapReply.ResponseHeaders = resp.ContentResponse.Header
 					icapReply.ResponseContentLength = resp.ContentResponse.ContentLength
 					icapReply.ResponseBody = receivedBody
 				} else {
@@ -456,12 +589,77 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 			} else {
 				return nil, err
 			}
-			(*cache).Set(respCacheKey, icapReply)
+			(*p.ReplyCache).Set(respCacheKey, icapReply)
 		} else {
-			(*cache).Set(respCacheKey, icapReply)
+			(*p.ReplyCache).Set(respCacheKey, icapReply)
 			return nil, err
 		}
 	}
 
 	return request, nil
+}
+
+func (p *IcapProcessorImpl) SetupIcapClient(ctx context.Context, config IcapProcessorConfig) error {
+	var err error
+	clientOpts := []icapclient.ConfigOption{
+		icapclient.WithICAPConnectionTimeout(config.IcapTimeout),
+	}
+	if config.IcapBearerAuth {
+		err = p.refreshAuthCredentials(ctx, p.Config.IcapURL)
+		if err != nil {
+			return err
+		}
+	}
+
+	if strings.HasPrefix(config.IcapURL, "icaps://") {
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: config.TlsSkipVerify,
+			RootCAs:            config.TlsCertPool,
+			MinVersion:         tls.VersionTLS12,
+		}
+		clientOpts = append(clientOpts, icapclient.WithTLSConfig(tlsCfg))
+
+		if config.IcapTunneling {
+			clientOpts = append(clientOpts, icapclient.WithH2Tunnel())
+			if config.IcapBearerAuth {
+				// Add authentication header for proxy
+				clientOpts = append(clientOpts, icapclient.WithH2ConnectHeader(http.Header{
+					"authorization": []string{fmt.Sprintf("Bearer %s", bearerToken.AccessToken)},
+				}))
+			}
+		}
+	} else {
+		if config.IcapTunneling {
+			clientOpts = append(clientOpts, icapclient.WithH2CTunnel())
+			if config.IcapBearerAuth {
+				// Add authentication header for proxy
+				clientOpts = append(clientOpts, icapclient.WithH2CConnectHeader(http.Header{
+					"authorization": []string{fmt.Sprintf("Bearer %s", bearerToken.AccessToken)},
+				}))
+			}
+		}
+	}
+
+	client, err := icapclient.NewClient(clientOpts...)
+	if err != nil {
+		return err
+	}
+	p.Client = &client
+	return nil
+}
+
+func NewIcapProcessor(logger *slog.Logger, config IcapProcessorConfig, cache *IcapRequestCache, replyCache *IcapReplyCache) (*IcapProcessorImpl, error) {
+	icapImpl := IcapProcessorImpl{
+		StopRequested: make(chan bool, 1),
+		Stopped:       make(chan bool, 1),
+		Logger:        logger,
+		Cache:         cache,
+		ReplyCache:    replyCache,
+		Config:        config,
+	}
+	err := icapImpl.SetupIcapClient(context.TODO(), config)
+	if err != nil {
+		return nil, err
+	}
+	return &icapImpl, nil
 }

@@ -31,13 +31,41 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
                       log_format:
-                        text_format: "[%START_TIME%] \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%\" %RESPONSE_CODE% %RESPONSE_FLAGS% \"%RESP(X-EXTPROC-HELLO)%\" \"%RESP(CONTENT-TYPE)%\" \"%RESP(CONTENT-LENGTH)%\" %DURATION% ms\n"
+                        json_format:
+                          timestamp: "%START_TIME%"
+                          schema: "v1.0.0"
+                          source: "%DOWNSTREAM_REMOTE_ADDRESS%"
+                          status: "%RESPONSE_CODE%"
+                          method: "%REQ(:METHOD)%"
+                          duration: "%DURATION%"
+                          response_flags: "%RESPONSE_FLAGS%"
+                          user_agent: "%REQ(USER-AGENT)%"
+                          evil: "%REQ(X-EVIL)%"
+                          good: "%REQ(X-GOOD)%"
+                          upstream-service-time: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+                          downstream:
+                            tls:
+                              version: "%DOWNSTREAM_TLS_VERSION%"
+                          http:
+                            request:
+                              method: "%REQ(:METHOD)%"
+                              bytes: "%BYTES_RECEIVED%"
                 route_config:
                   name: local_route
                   virtual_hosts:
                     - name: local_service
                       domains: ["*"]
                       routes:
+                        - match:
+                            prefix: "/evil"
+                          request_headers_to_add:
+                            - header:
+                                key: "x-evil"
+                                value: "1"
+                          direct_response:
+                            status: 200
+                            body:
+                              inline_string: "Send the evil header"
                         - match:
                             prefix: "/test"
                           direct_response:

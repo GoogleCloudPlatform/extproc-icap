@@ -59,3 +59,9 @@ variable "dns_config" {
   })
   default = {}
 }
+
+variable "tunneler_container_image" {
+  description = "Run ICAP container in Cloud Run with H2C tunneler"
+  type        = string
+  default     = null
+}

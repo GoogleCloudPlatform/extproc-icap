@@ -326,6 +326,7 @@ module "icap_server_container" {
 }
 
 module "icap_server" {
+  for_each   = toset(var.tunneler_container_image == null ? [""] : [])
   source     = "github.com/GoogleCloudPlatform/cloud-foundation-fabric//modules/compute-vm?ref=v60.0.0"
   project_id = module.project.project_id
   zone       = format("%s-b", var.region)
@@ -366,6 +367,59 @@ module "icap_server" {
   tags = []
 }
 
+module "icap_server_run" {
+  for_each = toset(var.tunneler_container_image != null ? [""] : [])
+
+  source     = "github.com/GoogleCloudPlatform/cloud-foundation-fabric//modules/cloud-run-v2?ref=v60.0.0"
+  project_id = var.project_id
+  name       = "secure-web-proxy-clamav"
+  region     = var.region
+  containers = {
+    # First container needs to be H2C and since Golang sorts map alphabetically...
+    a-tunneler = {
+      image = var.tunneler_container_image
+      args  = []
+      env   = {}
+      ports = {
+        default = {
+          container_port = 8082
+          name           = "h2c"
+        }
+      }
+    }
+    b-icap-server = {
+      image = var.icap_container_image
+      args  = []
+      env   = {}
+      resources = {
+        limits = {
+          cpu    = "1000m"
+          memory = "2Gi"
+        }
+      }
+    }
+  }
+  revision = {
+    vpc_access = {
+      egress = "PRIVATE_RANGES_ONLY"
+      subnet = module.vpc.subnets[format("%s/%s", var.region, var.vpc_config.subnet_name)].name
+      tags   = []
+    }
+  }
+  service_config = {
+    # ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+    ingress = "INGRESS_TRAFFIC_ALL"
+  }
+  service_account_config = {
+    create = false
+    email  = module.server_service_account.email
+  }
+  iam = {
+    "roles/run.invoker" = [module.client_service_account.iam_email]
+  }
+  deletion_protection = false
+}
+
 module "icap_processor" {
   source     = "github.com/GoogleCloudPlatform/cloud-foundation-fabric//modules/cloud-run-v2?ref=v60.0.0"
   project_id = var.project_id
@@ -374,10 +428,17 @@ module "icap_processor" {
   containers = {
     icap-processor = {
       image = var.icap_processor_image
-      args = ["-log-level", "DEBUG", "-immediate-response", "-override-modified-status", "418"]
+      args = concat([
+        "-log-level", "DEBUG",
+        "-immediate-response",
+        "-override-modified-status", "418"
+        ], var.tunneler_container_image != null ? [
+        "-icap-authentication",
+        "-icap-tunneling"
+      ] : [])
       env = {
         GOOGLE_PROJECT = module.project.project_id
-        ICAP_URL       = format("icap://%s:%d/avscan", module.icap_server.internal_ip, var.icap_container_port)
+        ICAP_URL       = var.tunneler_container_image == null ? format("icap://%s:%d/avscan", module.icap_server[""].internal_ip, var.icap_container_port) : format("icap://%s/avscan", replace(module.icap_server_run[""].service_uri, "https://", ""))
       }
       ports = {
         default = {
@@ -389,7 +450,7 @@ module "icap_processor" {
   }
   revision = {
     vpc_access = {
-      egress = "ALL_TRAFFIC"
+      egress = "PRIVATE_RANGES_ONLY"
       subnet = module.vpc.subnets[format("%s/%s", var.region, var.vpc_config.subnet_name)].name
       tags   = []
     }
@@ -397,6 +458,10 @@ module "icap_processor" {
   service_config = {
     ingress              = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
     invoker_iam_disabled = true
+  }
+  service_account_config = {
+    create = false
+    email  = module.client_service_account.email
   }
   deletion_protection = false
 }
@@ -440,7 +505,6 @@ module "load_balancer" {
       }
     }
   }
-
 
   backend_service_configs = {
     extproc = {
