@@ -1,5 +1,7 @@
 # Envoy extproc ICAP processor
 
+![Tests passing](https://github.com/github/docs/actions/workflows/test.yml/badge.svg)
+
 ## What is it?
 
 This project provides a way to integrate Envoy's External Processing ([extproc](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter))
