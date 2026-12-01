@@ -47,8 +47,6 @@ Usage of icapprocessor:
     	Add authentication to calls to ICAP server (service account bearer token)
   -icap-timeout duration
     	ICAP server timeout in seconds (default 1s)
-  -icap-tunneling
-    	Tunnel ICAP connections through HTTP/2 h2c
   -icap-url string
     	ICAP URL (icap://<host>:<port>/<path>)
   -ignore-request-headers string
