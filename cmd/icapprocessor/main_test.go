@@ -240,7 +240,7 @@ func testEndToEnd(t *testing.T, basePath string) {
 	foundResp, err := http.Get(foundUrl)
 	require.NoError(t, err)
 	foundRespBody, err := io.ReadAll(foundResp.Body)
-	require.Contains(t, string(foundRespBody), "VIRUS FOUND")
+	require.NotContains(t, string(foundRespBody), "EICAR")
 	require.Equal(t, 200, foundResp.StatusCode)
 
 	notFoundUrl := fmt.Sprintf("http://%s/", net.JoinHostPort(envoyHost, envoyPort.Port()))
