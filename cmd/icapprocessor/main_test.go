@@ -168,6 +168,8 @@ func setup(t *testing.T, basePath string) {
 	clamavC, err = testcontainers.Run(ctx, "", clamavContainer...)
 	require.NoError(t, err)
 
+	time.Sleep(60 * time.Second)
+
 	err = startIcapContainer(t, ctx, basePath, []string{"-icap-url", "icap://clamav:1344/avscan", "-immediate-response=false"})
 	require.NoError(t, err)
 
