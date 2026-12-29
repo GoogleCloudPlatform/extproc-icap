@@ -358,7 +358,7 @@ func (s *IcapProcessorCalloutService) Process(stream extproc.ExternalProcessor_P
 			s.Logger.Debug("Incoming HTTP request body", "end_of_stream", body.EndOfStream)
 
 			if currentRequest != nil {
-				currentRequest.RequestBody = body.Body
+				currentRequest.RequestBody = append(currentRequest.RequestBody, body.Body...)
 				currentRequest.Request.ContentLength = int64(len(currentRequest.RequestBody))
 				s.Logger.Debug("HTTP request (request body)", "request", currentRequest)
 
