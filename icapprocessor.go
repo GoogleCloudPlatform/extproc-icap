@@ -417,7 +417,12 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 					request.RequestHeaderUpdated = true
 				}
 
-				receivedBody, err := p.readRawChunkedPayload(bufio.NewReader(resp.ContentRequest.Body), true)
+				var receivedBody []byte
+				if responseWasCached {
+					receivedBody, err = io.ReadAll(resp.ContentRequest.Body)
+				} else {
+					receivedBody, err = p.readRawChunkedPayload(bufio.NewReader(resp.ContentRequest.Body), true)
+				}
 				if err == nil {
 					request.RequestBody = receivedBody
 					request.RequestBodyUpdated = true
@@ -428,12 +433,11 @@ func (p IcapProcessorImpl) ProcessRequestViaICAP(ctx context.Context, request *R
 					return nil, err
 				}
 			} else {
-				return nil, err
+				return nil, fmt.Errorf("ICAP REQMOD 200 response missing encapsulated request")
 			}
 			(*p.ReplyCache).Set(reqCacheKey, icapReply)
 		} else {
-			(*p.ReplyCache).Set(reqCacheKey, icapReply)
-			return nil, err
+			return nil, fmt.Errorf("unexpected ICAP REQMOD status %d %s", resp.StatusCode, resp.Status)
 		}
 	}
 
@@ -466,6 +470,10 @@ func (p IcapProcessorImpl) readRawChunkedPayload(r *bufio.Reader, ignoreBroken b
 
 		if chunkSize == 0 {
 			break
+		}
+		const maxChunkSize = 64 << 20 // 64 MiB
+		if chunkSize < 0 || chunkSize > maxChunkSize {
+			return nil, fmt.Errorf("invalid chunk size: %d", chunkSize)
 		}
 
 		buf := make([]byte, chunkSize)
@@ -518,7 +526,6 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 		}
 	}
 
-	var err error
 	if !responseWasCached {
 		req, err := icapclient.NewRequest(ctx, icapclient.MethodRESPMOD, p.getIcapURL(p.Config), nil, &httpResp)
 		if err != nil {
@@ -587,12 +594,11 @@ func (p IcapProcessorImpl) ProcessResponseViaICAP(ctx context.Context, request *
 					return nil, err
 				}
 			} else {
-				return nil, err
+				return nil, fmt.Errorf("ICAP RESPMOD 200 response missing encapsulated response")
 			}
 			(*p.ReplyCache).Set(respCacheKey, icapReply)
 		} else {
-			(*p.ReplyCache).Set(respCacheKey, icapReply)
-			return nil, err
+			return nil, fmt.Errorf("unexpected ICAP RESPMOD status %d %s", resp.StatusCode, resp.Status)
 		}
 	}
 
